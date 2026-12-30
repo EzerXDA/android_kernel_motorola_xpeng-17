@@ -78,8 +78,11 @@ enum ipi_msg_type {
 	IPI_TIMER,
 	IPI_IRQ_WORK,
 	IPI_WAKEUP,
+	IPI_CPU_STOP_NMI,
 	NR_IPI
 };
+
+static bool ipi_stop_nmi_ready __read_mostly;
 
 static int ipi_irq_base __read_mostly;
 static int nr_ipi __read_mostly = NR_IPI;
@@ -772,6 +775,7 @@ static const char *ipi_types[NR_IPI] __tracepoint_string = {
 	[IPI_TIMER]		= "Timer broadcast interrupts",
 	[IPI_IRQ_WORK]		= "IRQ work interrupts",
 	[IPI_WAKEUP]		= "CPU wake-up interrupts",
+	[IPI_CPU_STOP_NMI]	= "CPU stop (NMI) interrupts",
 };
 
 static void smp_cross_call(const struct cpumask *target, unsigned int ipinr);
@@ -783,6 +787,8 @@ int arch_show_interrupts(struct seq_file *p, int prec)
 	unsigned int cpu, i;
 
 	for (i = 0; i < NR_IPI; i++) {
+		if (!ipi_desc[i])
+			continue;
 		seq_printf(p, "%*s%u:%s", prec - 1, "IPI", i,
 			   prec >= 4 ? " " : "");
 		for_each_online_cpu(cpu)
@@ -881,6 +887,7 @@ static void do_handle_IPI(int ipinr)
 		break;
 
 	case IPI_CPU_STOP:
+	case IPI_CPU_STOP_NMI:
 		trace_android_vh_ipi_stop(get_irq_regs());
 		local_cpu_stop();
 		break;
@@ -941,8 +948,15 @@ static void ipi_setup(int cpu)
 	if (WARN_ON_ONCE(!ipi_irq_base))
 		return;
 
-	for (i = 0; i < nr_ipi; i++)
+	for (i = 0; i < nr_ipi; i++) {
+		if (i == IPI_CPU_STOP_NMI) {
+			if (ipi_stop_nmi_ready &&
+			    !prepare_percpu_nmi(ipi_irq_base + i))
+				enable_percpu_nmi(ipi_irq_base + i, 0);
+			continue;
+		}
 		enable_percpu_irq(ipi_irq_base + i, 0);
+	}
 }
 
 #ifdef CONFIG_HOTPLUG_CPU
@@ -953,8 +967,16 @@ static void ipi_teardown(int cpu)
 	if (WARN_ON_ONCE(!ipi_irq_base))
 		return;
 
-	for (i = 0; i < nr_ipi; i++)
+	for (i = 0; i < nr_ipi; i++) {
+		if (i == IPI_CPU_STOP_NMI) {
+			if (ipi_stop_nmi_ready) {
+				disable_percpu_nmi(ipi_irq_base + i);
+				teardown_percpu_nmi(ipi_irq_base + i);
+			}
+			continue;
+		}
 		disable_percpu_irq(ipi_irq_base + i);
+	}
 }
 #endif
 
@@ -967,6 +989,9 @@ void __init set_smp_ipi_range(int ipi_base, int n)
 
 	for (i = 0; i < nr_ipi; i++) {
 		int err;
+
+		if (i == IPI_CPU_STOP_NMI)
+			continue;
 
 		err = request_percpu_irq(ipi_base + i, ipi_handler,
 					 "IPI", &cpu_number);
@@ -981,6 +1006,29 @@ void __init set_smp_ipi_range(int ipi_base, int n)
 	/* Setup the boot CPU immediately */
 	ipi_setup(smp_processor_id());
 }
+
+static int __init ipi_stop_nmi_init(void)
+{
+	int irq, err;
+
+	if (!ipi_irq_base || nr_ipi <= IPI_CPU_STOP_NMI)
+		return 0;
+
+	irq = ipi_irq_base + IPI_CPU_STOP_NMI;
+	err = request_percpu_nmi(irq, ipi_handler, "IPI", &cpu_number);
+	if (err)
+		return 0;
+
+	ipi_desc[IPI_CPU_STOP_NMI] = irq_to_desc(irq);
+	irq_set_status_flags(irq, IRQ_HIDDEN);
+	if (!prepare_percpu_nmi(irq)) {
+		enable_percpu_nmi(irq, 0);
+		ipi_stop_nmi_ready = true;
+		pr_info("SMP: enabled Pseudo-NMI fallback for IPI_CPU_STOP\n");
+	}
+	return 0;
+}
+early_initcall(ipi_stop_nmi_init);
 
 void arch_smp_send_reschedule(int cpu)
 {
@@ -1024,6 +1072,20 @@ void smp_send_stop(void)
 	timeout = USEC_PER_SEC;
 	while (num_other_online_cpus() && timeout--)
 		udelay(1);
+
+	if (num_other_online_cpus() && ipi_stop_nmi_ready) {
+		cpumask_t mask;
+
+		cpumask_copy(&mask, cpu_online_mask);
+		cpumask_clear_cpu(smp_processor_id(), &mask);
+		pr_crit("SMP: sending NMI stop to unresponsive CPUs %*pbl\n",
+			cpumask_pr_args(&mask));
+		smp_cross_call(&mask, IPI_CPU_STOP_NMI);
+
+		timeout = USEC_PER_SEC;
+		while (num_other_online_cpus() && timeout--)
+			udelay(1);
+	}
 
 	if (num_other_online_cpus())
 		pr_warn("SMP: failed to stop secondary CPUs %*pbl\n",
