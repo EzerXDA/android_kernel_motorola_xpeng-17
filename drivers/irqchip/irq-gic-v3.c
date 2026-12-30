@@ -457,6 +457,15 @@ static int gic_irq_set_irqchip_state(struct irq_data *d,
 
 	switch (which) {
 	case IRQCHIP_STATE_PENDING:
+		/*
+		 * xpeng (lahaina): Haven/Gunyah emulates GICD and writes to
+		 * GICD_ISPENDR / GICD_ICPENDR on SPIs can stall the hypervisor
+		 * distributor until watchdog reset. Never poke SPI pending bits
+		 * through GICD when running under the emulated distributor.
+		 */
+		if (static_branch_unlikely(&gic_no_hw_retrigger) &&
+		    !gic_irq_in_rdist(d))
+			return val ? -EOPNOTSUPP : 0;
 		reg = val ? GICD_ISPENDR : GICD_ICPENDR;
 		break;
 
@@ -560,7 +569,9 @@ static int gic_irq_nmi_setup(struct irq_data *d)
 		return -EINVAL;
 
 	/* desc lock should already be held */
-	if (gic_irq_in_rdist(d)) {
+	if (get_intid_range(d) == SGI_RANGE) {
+		desc->handle_irq = handle_percpu_devid_fasteoi_nmi;
+	} else if (gic_irq_in_rdist(d)) {
 		u32 idx = gic_get_ppi_index(d);
 
 		/* Setting up PPI as NMI, only switch handler for first NMI */
@@ -597,7 +608,9 @@ static void gic_irq_nmi_teardown(struct irq_data *d)
 		return;
 
 	/* desc lock should already be held */
-	if (gic_irq_in_rdist(d)) {
+	if (get_intid_range(d) == SGI_RANGE) {
+		desc->handle_irq = handle_percpu_devid_irq;
+	} else if (gic_irq_in_rdist(d)) {
 		u32 idx = gic_get_ppi_index(d);
 
 		/* Tearing down NMI, only switch handler for last NMI */
